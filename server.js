@@ -190,6 +190,39 @@ async function probeIntegration(id) {
   return out;
 }
 
+/* TEMPORARY: try a wallet pay call with one integration ID. Removed after use. */
+async function probeWallet(id, msisdn) {
+  const out = { integration_id: id, msisdn: String(msisdn || '').replace(/\d(?=\d{3})/g, '*') };
+  try {
+    const auth = await paymob('/auth/tokens', { api_key: API_KEY });
+    const order = await paymob('/ecommerce/orders', {
+      auth_token: auth.token, delivery_needed: false, amount_cents: 2500,
+      currency: CURRENCY, merchant_order_id: 'probe-w-' + id + '-' + Date.now(),
+      items: [{ name: 'probe', amount_cents: 2500, quantity: 1 }]
+    });
+    const key = await paymob('/acceptance/payment_keys', {
+      auth_token: auth.token, amount_cents: 2500, expiration: 300,
+      order_id: order.id, currency: CURRENCY, integration_id: Number(id),
+      billing_data: {
+        first_name: 'Probe', last_name: 'Test', email: 'probe@aljobba.app',
+        phone_number: 'NA', street: 'NA', building: 'NA', floor: 'NA', apartment: 'NA',
+        city: 'NA', state: 'NA', country: 'EG', postal_code: 'NA', shipping_method: 'NA'
+      }
+    });
+    out.key_ok = true;
+    const r = await fetch(BASE + '/acceptance/payments/pay', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source: { identifier: String(msisdn), subtype: 'WALLET' }, payment_token: key.token })
+    });
+    const text = await r.text();
+    out.pay_status = r.status;
+    out.pay_body = text.slice(0, 500);
+  } catch (e) {
+    out.error = String((e && e.message) || e).slice(0, 400);
+  }
+  return out;
+}
+
 function send(res, code, obj) {
   const body = JSON.stringify(obj);
   res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'Content-Type' });
@@ -551,6 +584,11 @@ http.createServer(function (req, res) {
         const body = raw ? JSON.parse(raw) : {};
         const out = await aiReply(body);
         return send(res, out.code, out.obj);
+      }
+      if (req.method === 'GET' && url.pathname === '/probe-wallet') {
+        const id = url.searchParams.get('id') || '';
+        const ms = url.searchParams.get('msisdn') || '';
+        return send(res, 200, await probeWallet(id, ms));
       }
       if (req.method === 'GET' && url.pathname === '/probe') {
         const ids = (url.searchParams.get('ids') || '').split(',').filter(Boolean);
