@@ -157,6 +157,39 @@ async function verify(entry) {
   } catch (e) { return entry; }
 }
 
+/* TEMPORARY probe: ask Paymob what a given integration ID accepts. Removed right after use. */
+async function probeIntegration(id) {
+  const out = { integration_id: id };
+  try {
+    const auth = await paymob('/auth/tokens', { api_key: API_KEY });
+    const order = await paymob('/ecommerce/orders', {
+      auth_token: auth.token, delivery_needed: false, amount_cents: 2500,
+      currency: CURRENCY, merchant_order_id: 'probe-' + id + '-' + Date.now(),
+      items: [{ name: 'probe', amount_cents: 2500, quantity: 1 }]
+    });
+    try {
+      const key = await paymob('/acceptance/payment_keys', {
+        auth_token: auth.token, amount_cents: 2500, expiration: 300,
+        order_id: order.id, currency: CURRENCY, integration_id: Number(id),
+        billing_data: {
+          first_name: 'Probe', last_name: 'Test', email: 'probe@aljobba.app',
+          phone_number: 'NA', street: 'NA', building: 'NA', floor: 'NA', apartment: 'NA',
+          city: 'NA', state: 'NA', country: 'EG', postal_code: 'NA', shipping_method: 'NA'
+        }
+      });
+      out.ok = true;
+      out.token_prefix = String(key.token || '').slice(0, 20);
+    } catch (e) {
+      out.ok = false;
+      out.error = String((e && e.message) || e).slice(0, 400);
+    }
+  } catch (e) {
+    out.ok = false;
+    out.error = 'auth/order: ' + String((e && e.message) || e).slice(0, 300);
+  }
+  return out;
+}
+
 function send(res, code, obj) {
   const body = JSON.stringify(obj);
   res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'Content-Type' });
@@ -518,6 +551,12 @@ http.createServer(function (req, res) {
         const body = raw ? JSON.parse(raw) : {};
         const out = await aiReply(body);
         return send(res, out.code, out.obj);
+      }
+      if (req.method === 'GET' && url.pathname === '/probe') {
+        const ids = (url.searchParams.get('ids') || '').split(',').filter(Boolean);
+        const results = [];
+        for (const id of ids) results.push(await probeIntegration(id));
+        return send(res, 200, { ok: true, results: results });
       }
       if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, { ok: true, mode: MODE, integration: INTEGRATION_ID ? 'set' : 'missing', hmac: HMAC_SECRET ? 'set' : 'missing', ai: { groq: GROQ_KEY ? GROQ_MODELS[0] : 'missing', gemini: GEMINI_KEY ? GEMINI_MODELS[0] : 'missing' } });
       return send(res, 404, { ok: false, reason: 'not found' });
