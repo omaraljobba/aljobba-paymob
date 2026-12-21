@@ -1,0 +1,12 @@
+{
+  "name": "aljobba-paymob",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Aljobba Play coin-purchase endpoint (Paymob), zero dependencies",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test.js"
+  },
+  "engines": { "node": ">=20" }
+}
