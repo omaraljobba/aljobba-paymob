@@ -19,7 +19,12 @@ const HMAC_SECRET = process.env.PAYMOB_HMAC || '';               // live mode ha
 const CURRENCY = process.env.PAYMOB_CURRENCY || 'EGP';
 const PORT = Number(process.env.PORT || 8790);
 const STORE = process.env.ORDERS_FILE || '/tmp/aljobba-orders.json';
-const PUBLIC_URL = process.env.PUBLIC_URL || ('http://127.0.0.1:' + PORT);
+const PUBLIC_URL = (function () {
+  /* a bare host in the env var must not turn the redirect into a path on this service */
+  let u = String(process.env.PUBLIC_URL || ('http://127.0.0.1:' + PORT)).trim();
+  if (!/^https?:\/\//i.test(u)) u = 'https://' + u;
+  return u.replace(/\/+$/, '');
+})();
 
 /* the four packs, in piastres, exactly as the game shows them */
 const PACKS = {
