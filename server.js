@@ -271,7 +271,8 @@ function playerRow(p, me, now, db) {
     online: (now - p.lastSeen) < ONLINE_MS,
     friend: !!db.friends[fk],
     pending: req ? (req.to === me ? 'in' : 'out') : '',
-    invite: (db.invites[fk] && (now - db.invites[fk].at) < 5 * 60 * 1000) ? (db.invites[fk].to === me ? 'in' : 'out') : ''
+    invite: (db.invites[fk] && (now - db.invites[fk].at) < 5 * 60 * 1000) ? (db.invites[fk].to === me ? 'in' : 'out') : '',
+    inviteState: db.invites[fk] ? db.invites[fk].state : ''
   };
 }
 function board(body) {
