@@ -562,6 +562,9 @@ http.createServer(function (req, res) {
         const out = await aiReply(body);
         return send(res, out.code, out.obj);
       }
+      if (req.method === 'GET' && url.pathname === '/methods') {
+        return send(res, 200, { ok: true, methods: { card: !!INTEGRATION_ID, wallet: !!WALLET_INTEGRATION_ID } });
+      }
       if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, { ok: true, mode: MODE, integration: INTEGRATION_ID ? 'set' : 'missing', hmac: HMAC_SECRET ? 'set' : 'missing', ai: { groq: GROQ_KEY ? GROQ_MODELS[0] : 'missing', gemini: GEMINI_KEY ? GEMINI_MODELS[0] : 'missing' } });
       return send(res, 404, { ok: false, reason: 'not found' });
     } catch (e) {
