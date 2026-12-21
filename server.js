@@ -126,6 +126,37 @@ function settle(payload, res) {
   return res(200, { ok: true, status: 'paid' });
 }
 
+/* Ask Paymob itself what happened to an order. The callback can miss (the free
+   Render plan sleeps, and Paymob retries a URL that is cold), so a pending
+   order is checked against Paymob's own transaction list before it is trusted. */
+async function verify(entry) {
+  if (!entry || entry.status !== 'pending' || !entry.paymobOrder) return entry;
+  try {
+    const auth = await paymob('/auth/tokens', { api_key: API_KEY });
+    const r = await fetch(BASE + '/acceptance/transactions?order_id=' + encodeURIComponent(entry.paymobOrder), {
+      headers: { Authorization: 'Bearer ' + auth.token }
+    });
+    if (!r.ok) return entry;
+    const list = await r.json();
+    const arr = Array.isArray(list) ? list : (list && list.results) || [];
+    const tx = arr.find(function (t) { return t && t.order && String(t.order.id) === String(entry.paymobOrder); }) || arr[0];
+    if (!tx) return entry;
+    const db = load();
+    const fresh = db[entry.id] || entry;
+    const ok = tx.success === true || tx.success === 'true';
+    const pending = tx.pending === true || tx.pending === 'true';
+    if (ok) {
+      if (Number(tx.amount_cents) !== fresh.amount) { fresh.status = 'failed'; fresh.note = 'amount mismatch'; }
+      else { fresh.status = 'paid'; fresh.transaction = tx.id; fresh.paidAt = Date.now(); }
+    } else if (!pending) {
+      fresh.status = 'failed'; fresh.note = 'declined';
+    }
+    db[fresh.id] = fresh;
+    save(db);
+    return fresh;
+  } catch (e) { return entry; }
+}
+
 function send(res, code, obj) {
   const body = JSON.stringify(obj);
   res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'Content-Type' });
@@ -440,15 +471,17 @@ http.createServer(function (req, res) {
         /* the player goes back to the game, not to this service: GAME_URL is the
            address the game is actually served from */
         const back = String(process.env.GAME_URL || PUBLIC_URL).replace(/\/+$/, '');
-        const target = entry ? (back + '/?paid=' + entry.id + '&status=' + entry.status) : (back + '/?paid=none');
+        const settled = entry ? await verify(entry) : null;
+        const target = settled ? (back + '/?paid=' + settled.id + '&status=' + settled.status) : (back + '/?paid=none');
         res.writeHead(302, { Location: target });
         return res.end();
       }
       const m = url.pathname.match(/^\/orders\/([a-f0-9]+)$/);
       if (req.method === 'GET' && m) {
         const db = load();
-        const entry = db[m[1]];
+        let entry = db[m[1]];
         if (!entry) return send(res, 404, { ok: false, reason: 'unknown order' });
+        if (entry.status === 'pending') entry = await verify(entry);
         return send(res, 200, { ok: true, id: entry.id, pack: entry.pack, coins: entry.coins, status: entry.status, mode: entry.mode });
       }
       if (req.method === 'POST' && url.pathname === '/players/heartbeat') {
