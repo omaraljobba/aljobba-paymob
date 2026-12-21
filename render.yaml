@@ -1,0 +1,25 @@
+# Render blueprint for the Aljobba Play Paymob endpoint.
+# Free web service, no database: order records live in ORDERS_FILE until a
+# persistent disk or Neon is added (see README).
+services:
+  - type: web
+    name: aljobba-paymob
+    runtime: node
+    plan: free
+    region: frankfurt
+    buildCommand: "echo no build step"
+    startCommand: "node server.js"
+    healthCheckPath: /health
+    envVars:
+      - key: PAYMOB_MODE
+        value: test
+      - key: PAYMOB_INTEGRATION_ID
+        value: "6118375"
+      - key: PAYMOB_API_KEY
+        sync: false
+      - key: PAYMOB_HMAC
+        sync: false
+      - key: GAME_URL
+        value: https://aljobba.surge.sh/
+      - key: ORDERS_FILE
+        value: /tmp/aljobba-orders.json
