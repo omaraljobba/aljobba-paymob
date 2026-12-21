@@ -127,6 +127,117 @@ function send(res, code, obj) {
   res.end(body);
 }
 
+
+/* ---------- المساعد: the in-game assistant, served from here so it does not
+   depend on a Cloudflare deploy. Groq answers first because it is fast and
+   steady; Gemini is the second line, and its thinking budget is only ever sent
+   to gemini* models (sending it to a Gemma model is a 400 that wastes a turn). */
+const AI_FACTS = [
+  'اسم اللعبة «الجبة» (Aljobba Play): لعبة عربيات ثلاثية الأبعاد بتشتغل في المتصفح، فيها عالم مفتوح وسباقات.',
+  'العربيات وأسعارها بالعملات الذهبية: بيك أب مجانية؛ جولف ١٥٠؛ هاتشباك ١٨٠؛ كي فان ٢٠٠؛ سيدان ٢٢٠؛ ستيشن ٢٤٠؛ سوبر كار ٢٥٠٠؛ ميني فان ٢٨٠؛ تاكسي ٢٦٠؛ تاكسي اصفر ٢٦٠؛ فان توصيل ٣٢٠؛ فان كبير ٤٠٠؛ SUV ٤٢٠؛ دون باجي ٥٢٠؛ 4x4 ٥٢٠؛ كلاسيك كوبيه ٥٥٠؛ ماسل كار ٦٠٠؛ رالي ٧٠٠؛ مدرعة ٩٠٠؛ بوليس ١٠٠٠؛ عربية طايرة ١٦٠٠؛ فورمولا ١٨٠٠.',
+  'الشخصيات: زياد وزينب مجانًا من أول ما تبدأ، وأي شخصية تانية من متجر الشخصيات بـ٣٠٠ عملة.',
+  'العملات الذهبية: بتتكسب من السباقات، و٥ عملات كل يوم لما تنشر حالة في الدردشة.',
+  'شحن العملات (لسه مش متوصل بالدفع، الأسعار مبدئية): ٣٠٠ عملة بـ٢٥ جنيه، ١٠٠٠ بـ٧٠، ٢٥٠٠ بـ١٥٠، ٦٠٠٠ بـ٣٢٥ جنيه مصري.',
+  'السباقات: ٩ عوالم (الساحل، الصحراء، المستقبل، المدينة، الجبال، الغابات، الفضاء، عصر الديناصورات، الشاطئ) و٥ أنواع (واقعي، شوارع، دريفت، خيالي، قفزات).',
+  'التحكم في السباق: عصا، دركسون، أزرار، لمس الجانبين، تيلت، أو تلقائي.',
+  'تطبيقات الهاتف جوه اللعبة: الدردشة، المتجر، الإعدادات، الكاميرا، المعرض، شحن العملات، والمساعد.',
+  'الحالات في الدردشة بتفضل ظاهرة ٢٤ ساعة، وليها عدّاد مشاهدات.',
+  'الكاميرا بتصوّر بالكاميرا الأمامية أو الخلفية أو تصوير الشاشة، والمعرض فيه مشاركة وتعديل وحذف.'
+].join('\n');
+const AI_SYSTEM = 'انت «المساعد»، مساعد ذكي جوه لعبة «الجبة». ردّك دايمًا بالمصري، قصير وودود، من غير حشو. ' +
+  'جاوب على أسئلة اللعبة من الحقائق اللي تحت بس، ولو حاجة مش موجودة فيها قول بصراحة إنك مش متأكد ومتخترعش. ' +
+  'وتقدر تجاوب على أسئلة عامة كمان لو حد سأل. متقولش أبدًا إنك موديل أو شركة.\n\nحقائق اللعبة:\n' + AI_FACTS;
+
+const GEMINI_KEY = process.env.GEMINI_API_KEY || '';
+const GROQ_KEY = process.env.GROQ_API_KEY || '';
+const splitList = function (v, d) { return String(v || d).split(',').map(function (x) { return x.trim(); }).filter(Boolean); };
+const GROQ_MODELS = splitList(process.env.AI_GROQ_MODELS, 'openai/gpt-oss-120b,openai/gpt-oss-20b');
+const GEMINI_MODELS = splitList(process.env.AI_GEMINI_MODELS, 'gemini-flash-latest,gemini-3.5-flash,gemma-4-26b-a4b-it');
+
+const aiHits = new Map();
+function aiBump(key, limit) {
+  const day = new Date().toISOString().slice(0, 10), k = key + ':' + day;
+  const n = (aiHits.get(k) || 0) + 1;
+  if (n > limit) return { ok: false, limit: limit };
+  aiHits.set(k, n);
+  if (aiHits.size > 4000) aiHits.clear();
+  return { ok: true, limit: limit };
+}
+function aiClean(msgs) {
+  const out = [];
+  (Array.isArray(msgs) ? msgs : []).slice(-12).forEach(function (m) {
+    const text = String((m && m.text) || '').slice(0, 2000).trim();
+    if (!text) return;
+    out.push({ role: (m.role === 'model' || m.role === 'assistant') ? 'model' : 'user', text: text });
+  });
+  return out;
+}
+async function fetchJson(url, opts, budget) {
+  const ctl = new AbortController();
+  const to = setTimeout(function () { ctl.abort(); }, budget);
+  try {
+    const r = await fetch(url, Object.assign({}, opts, { signal: ctl.signal }));
+    const text = await r.text();
+    if (!r.ok) { const e = new Error('http ' + r.status + ' ' + text.slice(0, 140)); e.status = r.status; e.body = text; throw e; }
+    return JSON.parse(text);
+  } finally { clearTimeout(to); }
+}
+async function groqOnce(model, msgs) {
+  const messages = [{ role: 'system', content: AI_SYSTEM }].concat(msgs.map(function (m) {
+    return { role: m.role === 'model' ? 'assistant' : 'user', content: m.text };
+  }));
+  const data = await fetchJson('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + GROQ_KEY },
+    body: JSON.stringify({ model: model, messages: messages, temperature: 0.7, max_tokens: 500 })
+  }, 14000);
+  const reply = (((data.choices || [])[0] || {}).message || {}).content || '';
+  if (!reply.trim()) throw new Error('groq ' + model + ' empty reply');
+  return reply.trim();
+}
+async function geminiOnce(model, msgs) {
+  const contents = [{ role: 'user', parts: [{ text: AI_SYSTEM }] }, { role: 'model', parts: [{ text: 'تمام، جاهز.' }] }];
+  msgs.forEach(function (m) { contents.push({ role: m.role, parts: [{ text: m.text }] }); });
+  const gen = { temperature: 0.7, maxOutputTokens: 500, topP: 0.95 };
+  if (/^gemini/i.test(model)) gen.thinkingConfig = { thinkingBudget: 0 };
+  const data = await fetchJson('https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent?key=' + encodeURIComponent(GEMINI_KEY), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ contents: contents, generationConfig: gen })
+  }, 16000);
+  const parts = (((data.candidates || [])[0] || {}).content || {}).parts || [];
+  const reply = parts.filter(function (p) { return p && !p.thought && p.text; }).map(function (p) { return p.text; }).join('').trim();
+  if (!reply) throw new Error('gemini ' + model + ' empty reply');
+  return reply;
+}
+async function aiReply(body) {
+  const device = String((body && body.device) || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40) || 'anon';
+  const force = String((body && body.force) || '');
+  const msgs = aiClean(body && body.messages);
+  if (!msgs.length) return { code: 400, obj: { ok: false, reason: 'empty' } };
+  const perDevice = aiBump('ai:d:' + device, 30);
+  if (!perDevice.ok) return { code: 429, obj: { ok: false, reason: 'device_limit', reply: 'وصلت لحد رسايل المساعد النهارده. جرّب تاني بكرة.' } };
+  const global = aiBump('ai:g', 800);
+  if (!global.ok) return { code: 429, obj: { ok: false, reason: 'global_limit', reply: 'المساعد مشغول جدًا النهارده. جرّب تاني بكرة.' } };
+  const errors = [];
+  const wantGroq = force !== 'gemini';
+  const wantGemini = force !== 'groq';
+  if (wantGroq) {
+    if (!GROQ_KEY) errors.push('groq key missing');
+    else for (let i = 0; i < GROQ_MODELS.length; i++) {
+      try { return { code: 200, obj: { ok: true, reply: await groqOnce(GROQ_MODELS[i], msgs), provider: 'groq', model: GROQ_MODELS[i] } }; }
+      catch (e) { errors.push('groq ' + GROQ_MODELS[i] + ' ' + String(e && e.message)); }
+    }
+  }
+  if (wantGemini) {
+    if (!GEMINI_KEY) errors.push('gemini key missing');
+    else for (let i = 0; i < GEMINI_MODELS.length; i++) {
+      try { return { code: 200, obj: { ok: true, reply: await geminiOnce(GEMINI_MODELS[i], msgs), provider: 'gemini', model: GEMINI_MODELS[i] } }; }
+      catch (e) { errors.push('gemini ' + GEMINI_MODELS[i] + ' ' + String(e && e.message)); }
+    }
+  }
+  return { code: 503, obj: { ok: false, reason: 'ai_unavailable', reply: 'المساعد مش متاح دلوقتي. جرّب بعد شوية.', errors: errors.slice(0, 8) } };
+}
+
 http.createServer(function (req, res) {
   let raw = '';
   req.on('data', function (c) { raw += c; });
@@ -168,7 +279,12 @@ http.createServer(function (req, res) {
         if (!entry) return send(res, 404, { ok: false, reason: 'unknown order' });
         return send(res, 200, { ok: true, id: entry.id, pack: entry.pack, coins: entry.coins, status: entry.status, mode: entry.mode });
       }
-      if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, { ok: true, mode: MODE, integration: INTEGRATION_ID ? 'set' : 'missing', hmac: HMAC_SECRET ? 'set' : 'missing' });
+      if (req.method === 'POST' && url.pathname === '/ai') {
+        const body = raw ? JSON.parse(raw) : {};
+        const out = await aiReply(body);
+        return send(res, out.code, out.obj);
+      }
+      if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, { ok: true, mode: MODE, integration: INTEGRATION_ID ? 'set' : 'missing', hmac: HMAC_SECRET ? 'set' : 'missing', ai: { groq: GROQ_KEY ? GROQ_MODELS[0] : 'missing', gemini: GEMINI_KEY ? GEMINI_MODELS[0] : 'missing' } });
       return send(res, 404, { ok: false, reason: 'not found' });
     } catch (e) {
       return send(res, e.code || 500, { ok: false, reason: String(e.message || e) });
