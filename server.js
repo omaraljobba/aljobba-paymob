@@ -332,6 +332,49 @@ function friendAction(body) {
   if (action === 'remove') { delete db.friends[fk]; socialSave(db); return { code: 200, obj: { ok: true, state: 'none' } }; }
   return { code: 400, obj: { ok: false, reason: 'unknown action' } };
 }
+function scoreSave(body) {
+  const id = cleanId(body && body.id), game = cleanId(body && body.game);
+  const v = Math.round(Number(body && body.score));
+  const lower = !!(body && body.lower);
+  if (!id || !game || !isFinite(v) || v < 0) return { code: 400, obj: { ok: false, reason: 'bad score' } };
+  const db = socialLoad();
+  if (!db.players[id]) return { code: 404, obj: { ok: false, reason: 'unknown player' } };
+  db.scores = db.scores || {};
+  db.scores[id] = db.scores[id] || {};
+  const cur = db.scores[id][game];
+  const better = !cur || (lower ? v < cur.v : v > cur.v);
+  if (better) db.scores[id][game] = { v: v, lower: lower, at: Date.now() };
+  socialSave(db);
+  return { code: 200, obj: { ok: true, game: game, best: db.scores[id][game].v, improved: !!better } };
+}
+function compare(body) {
+  const me = cleanId(body && body.me), other = cleanId(body && body.other);
+  if (!me || !other) return { code: 400, obj: { ok: false, reason: 'bad pair' } };
+  const db = socialLoad(), now = Date.now();
+  if (!db.friends[pairKey(me, other)]) return { code: 403, obj: { ok: false, reason: 'not friends yet' } };
+  const mine = (db.scores && db.scores[me]) || {}, theirs = (db.scores && db.scores[other]) || {};
+  const games = Object.keys(mine).concat(Object.keys(theirs)).filter(function (g, i, a) { return a.indexOf(g) === i; });
+  const rows = games.map(function (g) {
+    const a = mine[g] ? mine[g].v : null, b = theirs[g] ? theirs[g].v : null;
+    const lower = !!(mine[g] ? mine[g].lower : (theirs[g] ? theirs[g].lower : false));
+    let win = 'tie';
+    if (a === null && b !== null) win = 'other';
+    else if (b === null && a !== null) win = 'me';
+    else if (a !== null && b !== null) {
+      if (a === b) win = 'tie';
+      else win = (lower ? (a < b) : (a > b)) ? 'me' : 'other';
+    } else win = 'none';
+    return { game: g, mine: a, theirs: b, lower: lower, win: win };
+  });
+  rows.sort(function (x, y) { return x.game < y.game ? -1 : 1; });
+  const meWins = rows.filter(function (r) { return r.win === 'me'; }).length;
+  const otherWins = rows.filter(function (r) { return r.win === 'other'; }).length;
+  const p1 = db.players[me], p2 = db.players[other];
+  return { code: 200, obj: {
+    ok: true, me: { id: me, name: p1 ? p1.name : me }, other: { id: other, name: p2 ? p2.name : other },
+    rows: rows, meWins: meWins, otherWins: otherWins, played: rows.filter(function (r) { return r.mine !== null || r.theirs !== null; }).length,
+    verdict: meWins === otherWins ? 'tie' : (meWins > otherWins ? 'me' : 'other'), now: now } };
+}
 function playAction(body) {
   const me = cleanId(body && body.me), other = cleanId(body && body.to);
   const action = String((body && body.action) || 'invite');
@@ -418,6 +461,16 @@ http.createServer(function (req, res) {
       if (req.method === 'POST' && url.pathname === '/play') {
         const body = raw ? JSON.parse(raw) : {};
         const out = playAction(body);
+        return send(res, out.code, out.obj);
+      }
+      if (req.method === 'POST' && url.pathname === '/scores') {
+        const body = raw ? JSON.parse(raw) : {};
+        const out = scoreSave(body);
+        return send(res, out.code, out.obj);
+      }
+      if (req.method === 'POST' && url.pathname === '/compare') {
+        const body = raw ? JSON.parse(raw) : {};
+        const out = compare(body);
         return send(res, out.code, out.obj);
       }
       if (req.method === 'POST' && url.pathname === '/ai') {
