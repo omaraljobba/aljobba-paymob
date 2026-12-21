@@ -437,7 +437,10 @@ http.createServer(function (req, res) {
         };
         const db = load();
         const entry = Object.keys(db).map(function (k) { return db[k]; }).find(function (o) { return String(o.paymobOrder) === String(payload.order.id); });
-        const target = entry ? (PUBLIC_URL + '/?paid=' + entry.id + '&status=' + entry.status) : (PUBLIC_URL + '/?paid=none');
+        /* the player goes back to the game, not to this service: GAME_URL is the
+           address the game is actually served from */
+        const back = String(process.env.GAME_URL || PUBLIC_URL).replace(/\/+$/, '');
+        const target = entry ? (back + '/?paid=' + entry.id + '&status=' + entry.status) : (back + '/?paid=none');
         res.writeHead(302, { Location: target });
         return res.end();
       }
