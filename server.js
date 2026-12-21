@@ -191,8 +191,8 @@ async function probeIntegration(id) {
 }
 
 /* TEMPORARY: try a wallet pay call with one integration ID. Removed after use. */
-async function probeWallet(id, msisdn) {
-  const out = { integration_id: id, msisdn: String(msisdn || '').replace(/\d(?=\d{3})/g, '*') };
+async function probeWallet(id, msisdn, subtype) {
+  const out = { integration_id: id, subtype: subtype || 'WALLET', msisdn: String(msisdn || '').replace(/\d(?=\d{3})/g, '*') };
   try {
     const auth = await paymob('/auth/tokens', { api_key: API_KEY });
     const order = await paymob('/ecommerce/orders', {
@@ -212,7 +212,7 @@ async function probeWallet(id, msisdn) {
     out.key_ok = true;
     const r = await fetch(BASE + '/acceptance/payments/pay', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ source: { identifier: String(msisdn), subtype: 'WALLET' }, payment_token: key.token })
+      body: JSON.stringify({ source: { identifier: String(msisdn), subtype: subtype || 'WALLET' }, payment_token: key.token })
     });
     const text = await r.text();
     out.pay_status = r.status;
@@ -588,7 +588,8 @@ http.createServer(function (req, res) {
       if (req.method === 'GET' && url.pathname === '/probe-wallet') {
         const id = url.searchParams.get('id') || '';
         const ms = url.searchParams.get('msisdn') || '';
-        return send(res, 200, await probeWallet(id, ms));
+        const st = url.searchParams.get('subtype') || 'WALLET';
+        return send(res, 200, await probeWallet(id, ms, st));
       }
       if (req.method === 'GET' && url.pathname === '/probe') {
         const ids = (url.searchParams.get('ids') || '').split(',').filter(Boolean);
