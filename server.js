@@ -238,6 +238,126 @@ async function aiReply(body) {
   return { code: 503, obj: { ok: false, reason: 'ai_unavailable', reply: 'المساعد مش متاح دلوقتي. جرّب بعد شوية.', errors: errors.slice(0, 8) } };
 }
 
+
+/* ---------- اللاعبون: real player identities, the leaderboard, friend requests
+   and the play-together invite. Stored in a small JSON file next to the orders;
+   Render's free filesystem is ephemeral, so a redeploy resets it - the board says
+   how many players it knows rather than inventing any. */
+const SOCIAL_STORE = process.env.SOCIAL_FILE || '/tmp/aljobba-social.json';
+const ONLINE_MS = 90 * 1000;            /* a heartbeat older than this is offline */
+const KEEP_MS = 30 * 24 * 3600 * 1000;  /* forget players unseen for a month */
+
+function socialLoad() {
+  try {
+    const db = JSON.parse(fs.readFileSync(SOCIAL_STORE, 'utf8'));
+    if (!db || typeof db !== 'object') return { players: {}, friends: {}, requests: {}, invites: {} };
+    db.players = db.players || {}; db.friends = db.friends || {};
+    db.requests = db.requests || {}; db.invites = db.invites || {};
+    return db;
+  } catch (e) { return { players: {}, friends: {}, requests: {}, invites: {} }; }
+}
+function socialSave(db) {
+  try { fs.writeFileSync(SOCIAL_STORE, JSON.stringify(db)); } catch (e) {}
+}
+function cleanId(v) { return String(v || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40); }
+function cleanName(v) { return String(v || '').replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, 24); }
+function pairKey(a, b) { return [a, b].sort().join('|'); }
+
+function playerRow(p, me, now, db) {
+  const fk = pairKey(me, p.id);
+  const req = db.requests[fk];
+  return {
+    id: p.id, name: p.name, firstSeen: p.firstSeen, lastSeen: p.lastSeen,
+    online: (now - p.lastSeen) < ONLINE_MS,
+    friend: !!db.friends[fk],
+    pending: req ? (req.to === me ? 'in' : 'out') : '',
+    invite: (db.invites[fk] && (now - db.invites[fk].at) < 5 * 60 * 1000) ? (db.invites[fk].to === me ? 'in' : 'out') : ''
+  };
+}
+function board(body) {
+  const db = socialLoad(), now = Date.now();
+  const me = cleanId(body && body.me);
+  Object.keys(db.players).forEach(function (k) {
+    if (now - db.players[k].lastSeen > KEEP_MS) delete db.players[k];
+  });
+  const rows = Object.keys(db.players).map(function (k) { return playerRow(db.players[k], me, now, db); });
+  const order = String((body && body.order) || 'join');
+  rows.sort(function (a, b) {
+    if (order === 'online') {
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      return b.lastSeen - a.lastSeen;
+    }
+    if (order === 'name') return String(a.name).localeCompare(String(b.name), 'ar');
+    return a.firstSeen - b.firstSeen;
+  });
+  return { code: 200, obj: { ok: true, now: now, me: me, count: rows.length, online: rows.filter(function (r) { return r.online; }).length, players: rows } };
+}
+function heartbeat(body) {
+  const id = cleanId(body && body.id), name = cleanName(body && body.name);
+  if (!id) return { code: 400, obj: { ok: false, reason: 'no id' } };
+  const db = socialLoad(), now = Date.now();
+  const p = db.players[id];
+  if (!p) db.players[id] = { id: id, name: name || ('لاعب ' + id.slice(-4)), firstSeen: now, lastSeen: now };
+  else { p.lastSeen = now; if (name) p.name = name; }
+  socialSave(db);
+  return { code: 200, obj: { ok: true, id: id, name: db.players[id].name, firstSeen: db.players[id].firstSeen, players: Object.keys(db.players).length } };
+}
+function friendAction(body) {
+  const me = cleanId(body && body.me), other = cleanId(body && body.to);
+  const action = String((body && body.action) || 'request');
+  if (!me || !other || me === other) return { code: 400, obj: { ok: false, reason: 'bad pair' } };
+  const db = socialLoad(), now = Date.now(), fk = pairKey(me, other);
+  if (!db.players[me] || !db.players[other]) return { code: 404, obj: { ok: false, reason: 'unknown player' } };
+  if (action === 'request') {
+    if (db.friends[fk]) return { code: 200, obj: { ok: true, state: 'friends' } };
+    const cur = db.requests[fk];
+    if (cur && cur.to === other) return { code: 200, obj: { ok: true, state: 'pending_out' } };
+    if (cur && cur.to === me) {           /* both asked at once: that is a yes */
+      db.friends[fk] = { since: now }; delete db.requests[fk]; socialSave(db);
+      return { code: 200, obj: { ok: true, state: 'friends' } };
+    }
+    db.requests[fk] = { from: me, to: other, at: now };
+    socialSave(db);
+    return { code: 200, obj: { ok: true, state: 'pending_out' } };
+  }
+  if (action === 'accept' || action === 'decline') {
+    const cur = db.requests[fk];
+    if (!cur || cur.to !== me) return { code: 409, obj: { ok: false, reason: 'no request to answer' } };
+    delete db.requests[fk];
+    if (action === 'accept') db.friends[fk] = { since: now };
+    socialSave(db);
+    return { code: 200, obj: { ok: true, state: action === 'accept' ? 'friends' : 'declined' } };
+  }
+  if (action === 'remove') { delete db.friends[fk]; socialSave(db); return { code: 200, obj: { ok: true, state: 'none' } }; }
+  return { code: 400, obj: { ok: false, reason: 'unknown action' } };
+}
+function playAction(body) {
+  const me = cleanId(body && body.me), other = cleanId(body && body.to);
+  const action = String((body && body.action) || 'invite');
+  if (!me || !other || me === other) return { code: 400, obj: { ok: false, reason: 'bad pair' } };
+  const db = socialLoad(), now = Date.now(), fk = pairKey(me, other);
+  if (!db.friends[fk]) return { code: 403, obj: { ok: false, reason: 'not friends yet' } };
+  if (!db.players[other]) return { code: 404, obj: { ok: false, reason: 'unknown player' } };
+  if (action === 'invite') {
+    db.invites[fk] = { from: me, to: other, at: now, state: 'pending' };
+    socialSave(db);
+    return { code: 200, obj: { ok: true, state: 'pending' } };
+  }
+  if (action === 'accept' || action === 'decline') {
+    const cur = db.invites[fk];
+    if (!cur || cur.to !== me) return { code: 409, obj: { ok: false, reason: 'no invite to answer' } };
+    cur.state = action === 'accept' ? 'accepted' : 'declined';
+    cur.at = now;
+    socialSave(db);
+    return { code: 200, obj: { ok: true, state: cur.state } };
+  }
+  if (action === 'state') {
+    const cur = db.invites[fk];
+    return { code: 200, obj: { ok: true, state: cur ? cur.state : 'none', from: cur ? cur.from : '' } };
+  }
+  return { code: 400, obj: { ok: false, reason: 'unknown action' } };
+}
+
 http.createServer(function (req, res) {
   let raw = '';
   req.on('data', function (c) { raw += c; });
@@ -278,6 +398,26 @@ http.createServer(function (req, res) {
         const entry = db[m[1]];
         if (!entry) return send(res, 404, { ok: false, reason: 'unknown order' });
         return send(res, 200, { ok: true, id: entry.id, pack: entry.pack, coins: entry.coins, status: entry.status, mode: entry.mode });
+      }
+      if (req.method === 'POST' && url.pathname === '/players/heartbeat') {
+        const body = raw ? JSON.parse(raw) : {};
+        const out = heartbeat(body);
+        return send(res, out.code, out.obj);
+      }
+      if (req.method === 'POST' && url.pathname === '/players') {
+        const body = raw ? JSON.parse(raw) : {};
+        const out = board(body);
+        return send(res, out.code, out.obj);
+      }
+      if (req.method === 'POST' && url.pathname === '/friends') {
+        const body = raw ? JSON.parse(raw) : {};
+        const out = friendAction(body);
+        return send(res, out.code, out.obj);
+      }
+      if (req.method === 'POST' && url.pathname === '/play') {
+        const body = raw ? JSON.parse(raw) : {};
+        const out = playAction(body);
+        return send(res, out.code, out.obj);
       }
       if (req.method === 'POST' && url.pathname === '/ai') {
         const body = raw ? JSON.parse(raw) : {};
