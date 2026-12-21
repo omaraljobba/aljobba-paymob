@@ -13,7 +13,8 @@ const fs = require('fs');
 const MODE = process.env.PAYMOB_MODE || 'test';            // 'test' | 'live' - a config change only
 const BASE = process.env.PAYMOB_BASE || 'https://accept.paymob.com/api';
 const API_KEY = process.env.PAYMOB_API_KEY || '';
-const INTEGRATION_ID = process.env.PAYMOB_INTEGRATION_ID || '';   // different number in live mode
+const INTEGRATION_ID = process.env.PAYMOB_INTEGRATION_ID || '';
+const WALLET_INTEGRATION_ID = process.env.PAYMOB_WALLET_INTEGRATION_ID || '6119237';   // different number in live mode
 const IFRAME_ID = process.env.PAYMOB_IFRAME_ID || '';             // optional, if he uses an iframe
 const HMAC_SECRET = process.env.PAYMOB_HMAC || '';               // live mode has its own
 const CURRENCY = process.env.PAYMOB_CURRENCY || 'EGP';
@@ -75,7 +76,7 @@ function hmacOk(obj, given) {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-async function createOrder(packId, player) {
+async function createOrder(packId, player, method) {
   const pack = PACKS[packId];
   if (!pack) throw Object.assign(new Error('unknown pack'), { code: 400 });
   const auth = await paymob('/auth/tokens', { api_key: API_KEY });
@@ -93,7 +94,7 @@ async function createOrder(packId, player) {
     expiration: 3600,
     order_id: order.id,
     currency: CURRENCY,
-    integration_id: Number(INTEGRATION_ID),
+    integration_id: Number(method === 'wallet' ? WALLET_INTEGRATION_ID : INTEGRATION_ID),
     billing_data: {
       first_name: 'Aljobba', last_name: 'Player', email: 'player@aljobba.app',
       phone_number: 'NA', street: 'NA', building: 'NA', floor: 'NA', apartment: 'NA',
@@ -102,12 +103,17 @@ async function createOrder(packId, player) {
   });
   const db = load();
   const localId = id();
-  db[localId] = { id: localId, pack: packId, coins: pack.coins, amount: pack.amount, player: player || '', paymobOrder: order.id, status: 'pending', mode: MODE, created: Date.now() };
+  db[localId] = { id: localId, pack: packId, coins: pack.coins, amount: pack.amount, player: player || '', paymobOrder: order.id, status: 'pending', mode: MODE, method: method === 'wallet' ? 'wallet' : 'card', token: key.token, created: Date.now() };
   save(db);
   const checkoutUrl = IFRAME_ID
     ? BASE + '/acceptance/iframes/' + IFRAME_ID + '?payment_token=' + key.token
     : BASE + '/acceptance/payments/pay?payment_token=' + key.token;
-  return { orderId: localId, paymobOrder: order.id, checkoutUrl: checkoutUrl, amount: pack.amount, coins: pack.coins, mode: MODE };
+  if (method === 'wallet') {
+    /* a wallet has no hosted page: the player types the wallet number and we
+       push the request to the wallet, which asks its owner to approve */
+    return { orderId: localId, paymobOrder: order.id, method: 'wallet', needsMsisdn: true, amount: pack.amount, coins: pack.coins, mode: MODE };
+  }
+  return { orderId: localId, paymobOrder: order.id, method: 'card', checkoutUrl: checkoutUrl, amount: pack.amount, coins: pack.coins, mode: MODE };
 }
 
 function settle(payload, res) {
@@ -157,70 +163,35 @@ async function verify(entry) {
   } catch (e) { return entry; }
 }
 
-/* TEMPORARY probe: ask Paymob what a given integration ID accepts. Removed right after use. */
-async function probeIntegration(id) {
-  const out = { integration_id: id };
-  try {
-    const auth = await paymob('/auth/tokens', { api_key: API_KEY });
-    const order = await paymob('/ecommerce/orders', {
-      auth_token: auth.token, delivery_needed: false, amount_cents: 2500,
-      currency: CURRENCY, merchant_order_id: 'probe-' + id + '-' + Date.now(),
-      items: [{ name: 'probe', amount_cents: 2500, quantity: 1 }]
-    });
-    try {
-      const key = await paymob('/acceptance/payment_keys', {
-        auth_token: auth.token, amount_cents: 2500, expiration: 300,
-        order_id: order.id, currency: CURRENCY, integration_id: Number(id),
-        billing_data: {
-          first_name: 'Probe', last_name: 'Test', email: 'probe@aljobba.app',
-          phone_number: 'NA', street: 'NA', building: 'NA', floor: 'NA', apartment: 'NA',
-          city: 'NA', state: 'NA', country: 'EG', postal_code: 'NA', shipping_method: 'NA'
-        }
-      });
-      out.ok = true;
-      out.token_prefix = String(key.token || '').slice(0, 20);
-    } catch (e) {
-      out.ok = false;
-      out.error = String((e && e.message) || e).slice(0, 400);
-    }
-  } catch (e) {
-    out.ok = false;
-    out.error = 'auth/order: ' + String((e && e.message) || e).slice(0, 300);
-  }
-  return out;
-}
 
-/* TEMPORARY: try a wallet pay call with one integration ID. Removed after use. */
-async function probeWallet(id, msisdn, subtype) {
-  const out = { integration_id: id, subtype: subtype || 'WALLET', msisdn: String(msisdn || '').replace(/\d(?=\d{3})/g, '*') };
+/* Push a wallet payment request to the wallet. Paymob answers pending and the
+   wallet's owner approves it in the wallet app; coins still wait for verify. */
+async function payWallet(orderId, msisdn) {
+  const db = load();
+  const entry = db[orderId];
+  if (!entry) return { code: 404, obj: { ok: false, reason: 'unknown order' } };
+  if (entry.method !== 'wallet') return { code: 400, obj: { ok: false, reason: 'not a wallet order' } };
+  if (entry.status !== 'pending') return { code: 200, obj: { ok: true, status: entry.status } };
+  const num = String(msisdn || '').replace(/[^0-9]/g, '');
+  if (!/^01[0-9]{9}$/.test(num)) return { code: 400, obj: { ok: false, reason: 'bad wallet number' } };
   try {
-    const auth = await paymob('/auth/tokens', { api_key: API_KEY });
-    const order = await paymob('/ecommerce/orders', {
-      auth_token: auth.token, delivery_needed: false, amount_cents: 2500,
-      currency: CURRENCY, merchant_order_id: 'probe-w-' + id + '-' + Date.now(),
-      items: [{ name: 'probe', amount_cents: 2500, quantity: 1 }]
-    });
-    const key = await paymob('/acceptance/payment_keys', {
-      auth_token: auth.token, amount_cents: 2500, expiration: 300,
-      order_id: order.id, currency: CURRENCY, integration_id: Number(id),
-      billing_data: {
-        first_name: 'Probe', last_name: 'Test', email: 'probe@aljobba.app',
-        phone_number: 'NA', street: 'NA', building: 'NA', floor: 'NA', apartment: 'NA',
-        city: 'NA', state: 'NA', country: 'EG', postal_code: 'NA', shipping_method: 'NA'
-      }
-    });
-    out.key_ok = true;
     const r = await fetch(BASE + '/acceptance/payments/pay', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ source: { identifier: String(msisdn), subtype: subtype || 'WALLET' }, payment_token: key.token })
+      body: JSON.stringify({ source: { identifier: num, subtype: 'WALLET' }, payment_token: entry.token })
     });
     const text = await r.text();
-    out.pay_status = r.status;
-    out.pay_body = text.slice(0, 500);
+    let data = null;
+    try { data = JSON.parse(text); } catch (e) { data = { raw: text.slice(0, 200) }; }
+    entry.walletTried = Date.now();
+    entry.walletTx = data && data.id;
+    entry.walletPending = !!(data && data.pending);
+    if (data && data.success === true) { /* still settled by verify, never here */ }
+    save(db);
+    if (!r.ok) return { code: 200, obj: { ok: false, reason: 'wallet refused', detail: String(text).slice(0, 200) } };
+    return { code: 200, obj: { ok: true, status: 'pending', transaction: data && data.id, message: data && data.data && data.data.message } };
   } catch (e) {
-    out.error = String((e && e.message) || e).slice(0, 400);
+    return { code: 200, obj: { ok: false, reason: 'wallet error', detail: String(e && e.message).slice(0, 160) } };
   }
-  return out;
 }
 
 function send(res, code, obj) {
@@ -513,7 +484,13 @@ http.createServer(function (req, res) {
       const url = new URL(req.url, 'http://x');
       if (req.method === 'POST' && url.pathname === '/orders') {
         const body = raw ? JSON.parse(raw) : {};
-        return send(res, 200, await createOrder(body.pack, body.player));
+        return send(res, 200, await createOrder(body.pack, body.player, body.method));
+      }
+      const paym = url.pathname.match(/^\/orders\/([a-f0-9]+)\/pay$/);
+      if (req.method === 'POST' && paym) {
+        const body = raw ? JSON.parse(raw) : {};
+        const out = await payWallet(paym[1], body.msisdn);
+        return send(res, out.code, out.obj);
       }
       if (req.method === 'POST' && url.pathname === '/paymob/callback') {
         const body = raw ? JSON.parse(raw) : {};
@@ -584,18 +561,6 @@ http.createServer(function (req, res) {
         const body = raw ? JSON.parse(raw) : {};
         const out = await aiReply(body);
         return send(res, out.code, out.obj);
-      }
-      if (req.method === 'GET' && url.pathname === '/probe-wallet') {
-        const id = url.searchParams.get('id') || '';
-        const ms = url.searchParams.get('msisdn') || '';
-        const st = url.searchParams.get('subtype') || 'WALLET';
-        return send(res, 200, await probeWallet(id, ms, st));
-      }
-      if (req.method === 'GET' && url.pathname === '/probe') {
-        const ids = (url.searchParams.get('ids') || '').split(',').filter(Boolean);
-        const results = [];
-        for (const id of ids) results.push(await probeIntegration(id));
-        return send(res, 200, { ok: true, results: results });
       }
       if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, { ok: true, mode: MODE, integration: INTEGRATION_ID ? 'set' : 'missing', hmac: HMAC_SECRET ? 'set' : 'missing', ai: { groq: GROQ_KEY ? GROQ_MODELS[0] : 'missing', gemini: GEMINI_KEY ? GEMINI_MODELS[0] : 'missing' } });
       return send(res, 404, { ok: false, reason: 'not found' });
